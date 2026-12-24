@@ -8,13 +8,13 @@
 #   管理：reality
 #
 # 安全约定（每条都对应一次真实踩坑）：
-#   · 只动自己装的东西：/opt/reality、reality.service、/usr/local/bin/reality
+#   · 只动自己装的东西：/opt/reality、reality.service、/usr/local/bin/reality；装之前已经有同名的就不装
 #   · 不 kill、不停任何不是自己的进程和服务
-#   · 改配置先过 xray -test；重启后起不来自动换回上一份
+#   · 换配置 / 换内核：备份和新文件都放好了才改名换上；起不来自动换回，验过真好了才说「已换回」
 #   · Xray 只从官方 GitHub 下载，SHA256 对不上就不装
 #   · 不记访问日志
 
-SCRIPT_VERSION="1.0.2"
+SCRIPT_VERSION="1.0.3"
 REPO="Frank683456/reality-script"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 XRAY_REPO="XTLS/Xray-core"
@@ -30,6 +30,7 @@ RUN_USER=reality
 UNIT=/etc/systemd/system/reality.service
 TUNIT_SVC=/etc/systemd/system/reality-traffic.service
 TUNIT_TIMER=/etc/systemd/system/reality-traffic.timer
+TIMER=reality-traffic.timer
 SYSCTL_FILE=/etc/sysctl.d/99-reality-bbr.conf
 FW_TAG=reality-script
 
@@ -173,6 +174,28 @@ hb() {
 
 # 版本比较：a 比 b 新？
 newer() { [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]; }
+
+# 换文件：备份和新文件都先在同一个目录里放好，都成了才改名顶上去（改名是一瞬间的事，不会留下半个文件）。
+# 哪一步没成，现用的原样不动。replace_file 新文件 现用的 备份成 [install 选项...]
+replace_file() {
+	local src=$1 dst=$2 bak=$3
+	shift 3
+	if install "$@" "$dst" "$bak.new" && install "$@" "$src" "$dst.new" &&
+		mv -f "$bak.new" "$bak" && mv -f "$dst.new" "$dst"; then
+		return 0
+	fi 2>>"$LOG"
+	rm -f "$bak.new" "$dst.new"
+	return 1
+}
+
+# 放一个文件进去，同样是先放好再改名。put_file 来源 目标 [install 选项...]
+put_file() {
+	local src=$1 dst=$2
+	shift 2
+	install "$@" "$src" "$dst.new" 2>>"$LOG" && mv -f "$dst.new" "$dst" 2>>"$LOG" && return 0
+	rm -f "$dst.new"
+	return 1
+}
 
 # ───────────────────────────── 状态读写 ─────────────────────────────
 
@@ -469,18 +492,35 @@ apply_conf() {
 		bad "新配置没通过 Xray 检查，没生效（原来的照常跑）"
 		return 1
 	fi
-	collect_traffic
-	cp -p "$CONF" "$BASE/config.prev.json"
-	install -m 640 -o root -g "$RUN_USER" "$new" "$CONF"
+	if ! replace_file "$new" "$CONF" "$BASE/config.prev.json" -m 640 -o root -g "$RUN_USER"; then
+		rm -f "$new"
+		bad "$BASE 写不进去（磁盘满了？），没换，原来的照常跑"
+		return 1
+	fi
 	rm -f "$new"
 	load
 	if svc_restart && selftest; then
 		return 0
 	fi
-	bad "新配置启动后自检没通过，已自动换回上一份"
-	install -m 640 -o root -g "$RUN_USER" "$BASE/config.prev.json" "$CONF"
-	svc_restart
+	bad "新配置启动后自检没通过，正在换回上一份……"
+	restored "上一份配置" mv -f "$BASE/config.prev.json" "$CONF"
+	return 1
+}
+
+# 换回去，再真验一遍，好了才说「已换回」。restored 换回什么 换回用的命令...
+restored() {
+	local what=$1
+	shift
+	if ! "$@" 2>>"$LOG"; then
+		bad "$what没换回去（$BASE 写不进去？），现在用的是没通过自检的那份，先别退出，看看日志"
+		return 1
+	fi
 	load
+	if svc_restart && selftest; then
+		good "已换回$what，自检通过"
+		return 0
+	fi
+	bad "已换回$what，但自检还是没通过：可能是外网或伪装网站一时不通，也可能服务起不来，看看日志（菜单 5）"
 	return 1
 }
 
@@ -497,6 +537,7 @@ svc_wait() {
 }
 
 svc_restart() {
+	collect_traffic # 计数器在 Xray 进程里，一重启就没了，先记下来
 	systemctl reset-failed "$SVC" >/dev/null 2>&1
 	systemctl restart "$SVC" >>"$LOG" 2>&1
 	svc_wait
@@ -516,22 +557,21 @@ uptime_txt() {
 	fi
 }
 
-write_file_if_changed() { # 内容从 stdin 来；变了返回 0
-	local f=$1 tmp
-	tmp=$(mktemp)
-	cat >"$tmp"
-	if [[ -f $f ]] && cmp -s "$tmp" "$f"; then
-		rm -f "$tmp"
-		return 1
+write_unit() { # 内容从 stdin 来；跟现有的不一样才写，写了就把文件名记进 UNITS_CHANGED
+	local f=$1 tmp rc=0
+	tmp=$(mktemp) && cat >"$tmp" || return 1
+	if ! cmp -s "$tmp" "$f" 2>/dev/null; then
+		if put_file "$tmp" "$f" -m 644; then UNITS_CHANGED+=" $f"; else rc=1; fi
 	fi
-	install -m 644 "$tmp" "$f"
 	rm -f "$tmp"
-	return 0
+	return $rc
 }
 
+# 三个服务文件，有一个写不进去就返回失败
 write_units() {
-	local changed=1
-	write_file_if_changed "$UNIT" <<EOF && changed=0
+	local rc=0
+	UNITS_CHANGED=''
+	write_unit "$UNIT" <<EOF || rc=1
 [Unit]
 Description=REALITY proxy (Xray) - managed by reality-script
 Documentation=https://github.com/$REPO
@@ -566,7 +606,7 @@ LockPersonality=true
 [Install]
 WantedBy=multi-user.target
 EOF
-	write_file_if_changed "$TUNIT_SVC" <<EOF && changed=0
+	write_unit "$TUNIT_SVC" <<EOF || rc=1
 [Unit]
 Description=REALITY traffic counter
 
@@ -574,7 +614,7 @@ Description=REALITY traffic counter
 Type=oneshot
 ExecStart=$CMD _collect
 EOF
-	write_file_if_changed "$TUNIT_TIMER" <<EOF && changed=0
+	write_unit "$TUNIT_TIMER" <<EOF || rc=1
 [Unit]
 Description=REALITY traffic counter (hourly)
 
@@ -586,8 +626,8 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-	systemctl daemon-reload
-	return $changed
+	systemctl daemon-reload || rc=1
+	return $rc
 }
 
 # ───────────────────────────── 防火墙 ─────────────────────────────
@@ -618,30 +658,57 @@ fw_label() {
 	esac
 }
 
-# ufw / firewalld：只记自己加的端口，卸载时只删自己加的
+# ufw / firewalld：只记自己加的端口，卸载时只删自己加的。加成了才记，删成了才划掉
+# 返回 0 ＝这个端口现在放行了（或者这种防火墙不归脚本管，见 fw_hints）
 fw_open_port() {
-	local p=$1
+	local p=$1 rule
 	case $FW in
 	ufw)
-		ufw status 2>/dev/null | grep -Eq "^$p(/tcp)?[[:space:]]" && return 0
+		rule=$(ufw status 2>/dev/null | grep -Eom1 "^$p(/tcp)?[[:space:]]+[A-Z]+( IN)?[[:space:]]+Anywhere([[:space:]]|$)")
+		case $rule in
+		*ALLOW* | *LIMIT*) return 0 ;; # 本来就放行了，不记成自己的
+		?*)
+			echo "ufw 里已经有一条专门拦 $p 的规则，没去改它" >>"$LOG"
+			return 1
+			;;
+		esac
 		ufw allow "$p/tcp" comment "$FW_TAG" >>"$LOG" 2>&1 || return 1
 		;;
 	firewalld)
-		firewall-cmd --permanent --query-port="$p/tcp" >/dev/null 2>&1 && return 0
-		{ firewall-cmd --permanent --add-port="$p/tcp" && firewall-cmd --reload; } >>"$LOG" 2>&1 || return 1
+		if firewall-cmd --permanent --query-port="$p/tcp" >/dev/null 2>&1; then
+			# 别人早就加过，不记成自己的；加了但还没生效的，载入一次
+			firewall-cmd --query-port="$p/tcp" >/dev/null 2>&1 || firewall-cmd --reload >>"$LOG" 2>&1
+			return
+		fi
+		{ firewall-cmd --permanent --add-port="$p/tcp" && firewall-cmd --reload; } >>"$LOG" 2>&1 || {
+			firewall-cmd --permanent --remove-port="$p/tcp" >>"$LOG" 2>&1
+			return 1
+		}
+		;;
+	iptables)
+		# 平时由服务启动时加（fw_hook，会先清掉带标记的旧规则）；这里先加一次，加不进去就别往下走
+		iptables -I INPUT 1 -p tcp --dport "$p" -m comment --comment "$FW_TAG" -j ACCEPT 2>>"$LOG"
+		return
 		;;
 	*) return 0 ;;
 	esac
-	st_setj fw_ours "$(jq -c --argjson p "$p" '((.fw_ours // []) + [$p]) | unique' "$STATE")"
+	st_setj fw_ours "$(jq -c --argjson p "$p" '((.fw_ours // []) + [$p]) | unique' "$STATE")" && return 0
+	fw_drop_port "$p" # 记不下来就别留着，不然以后没人知道是谁加的
+	return 1
+}
+
+fw_drop_port() {
+	case $FW in
+	ufw) ufw --force delete allow "$1/tcp" >>"$LOG" 2>&1 ;;
+	firewalld) { firewall-cmd --permanent --remove-port="$1/tcp" && firewall-cmd --reload; } >>"$LOG" 2>&1 ;;
+	*) return 1 ;;
+	esac
 }
 
 fw_close_port() {
 	local p=$1
 	jq -e --argjson p "$p" '(.fw_ours // []) | index($p) != null' "$STATE" >/dev/null 2>&1 || return 0
-	case $FW in
-	ufw) ufw --force delete allow "$p/tcp" >>"$LOG" 2>&1 ;;
-	firewalld) { firewall-cmd --permanent --remove-port="$p/tcp" && firewall-cmd --reload; } >>"$LOG" 2>&1 ;;
-	esac
+	fw_drop_port "$p" || return 1 # 没删成：记录留着，卸载时再删
 	st_setj fw_ours "$(jq -c --argjson p "$p" '(.fw_ours // []) - [$p]' "$STATE")"
 }
 
@@ -691,6 +758,10 @@ enable_bbr() {
 		BBR_TXT="内核不支持 BBR，跳过"
 		return
 	fi
+	if [[ -e $SYSCTL_FILE ]]; then
+		BBR_TXT="$SYSCTL_FILE 已经有了，没动它"
+		return
+	fi
 	printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' >"$SYSCTL_FILE"
 	if sysctl -p "$SYSCTL_FILE" >>"$LOG" 2>&1; then
 		BBR_ADDED=true
@@ -703,29 +774,55 @@ enable_bbr() {
 
 # ───────────────────────────── 流量统计 ─────────────────────────────
 
-# 把 Xray 计数器读出来累加到 traffic.json（按天、按人），读完清零
+# traffic.json：{"2026-12-23": {"名字": [上传, 下载]}, …, "_seen": {"run": 这次启动的编号, "users": {"名字": [上传, 下载]}}}
+# 计数器从 Xray 启动一直往上加，不清零；每次只把比上回（_seen）多出来的记到当天。Xray 重启过（编号变了）就从 0 算起。
+# 记账和「上回读到哪」写在同一个文件里、一次改名换上：中途断掉、写不进去，下次都能补上，不会漏也不会重。
+
+# 每小时的定时记账和开着的菜单会撞上，排队来
+traffic_lock() { { (flock -w 15 9 && "$@") 9>"$BASE/.traffic.lock"; } 2>>"$LOG"; }
+
+# traffic_write jq的选项和程序...
+traffic_write() {
+	[[ -s $TRAFFIC ]] || echo '{}' >"$TRAFFIC"
+	jq "$@" "$TRAFFIC" >"$TRAFFIC.tmp" && chmod 600 "$TRAFFIC.tmp" && mv -f "$TRAFFIC.tmp" "$TRAFFIC" && return 0
+	rm -f "$TRAFFIC.tmp"
+	return 1
+}
+
+svc_run_id() { systemctl show "$SVC" -p InvocationID --value 2>/dev/null; }
+
 collect_traffic() {
 	[[ -f $STATE && -x $BIN ]] || return 0
 	systemctl is-active --quiet "$SVC" || return 0
-	local api out
-	api=$(st_get api_port)
-	out=$(timeout 5 "$BIN" api statsquery --server="127.0.0.1:$api" -pattern 'user>>>' -reset 2>/dev/null) || return 0
-	[[ -n $out ]] || return 0
-	[[ -s $TRAFFIC ]] || echo '{}' >"$TRAFFIC"
-	jq --arg d "$(date +%F)" --arg cut "$(date -d '-62 days' +%F)" --argjson s "$out" '
-		reduce (($s.stat // [])[]) as $x (.;
+	traffic_lock collect_now
+	return 0
+}
+
+collect_now() {
+	local out run
+	run=$(svc_run_id)
+	out=$(timeout 5 "$BIN" api statsquery --server="127.0.0.1:$(st_get api_port)" -pattern 'user>>>' 2>/dev/null) && [[ -n $out ]] || return 1
+	[[ $(svc_run_id) == "$run" ]] || return 1 # 正读着就重启了，分不清是哪次的数，下回再记
+	# shellcheck disable=SC2016 # jq 的变量，不是 bash 的
+	traffic_write --arg d "$(date +%F)" --arg cut "$(date -d '-62 days' +%F)" --arg run "$run" --argjson s "$out" '
+		(reduce (($s.stat // [])[]) as $x ({};
 			($x.name | split(">>>")) as $p
 			| if ($p | length) == 4 and $p[0] == "user" and $p[2] == "traffic" then
-				.[$d][$p[1]][(if $p[3] == "uplink" then 0 else 1 end)] += (($x.value // 0) | tonumber)
-			else . end)
-		| with_entries(select(.key >= $cut))' "$TRAFFIC" >"$TRAFFIC.tmp" && mv -f "$TRAFFIC.tmp" "$TRAFFIC"
-	chmod 600 "$TRAFFIC"
+				.[$p[1]][(if $p[3] == "uplink" then 0 else 1 end)] = (($x.value // 0) | tonumber)
+			else . end)) as $now
+		| (if ._seen.run == $run then ._seen.users else {} end) as $seen
+		| reduce ($now | to_entries[]) as $u (.;
+			reduce (0, 1) as $i (.;
+				($u.value[$i] // 0) as $n | ($seen[$u.key][$i] // 0) as $o
+				| (if $n >= $o then $n - $o else $n end) as $add
+				| if $add > 0 then .[$d][$u.key][$i] += $add else . end))
+		| ._seen = { run: $run, users: $now }
+		| with_entries(select(.key == "_seen" or .key >= $cut))'
 }
 
 # 每人：名字<TAB>今天字节<TAB>本月字节
 traffic_table() {
-	[[ -s $TRAFFIC ]] || echo '{}' >"$TRAFFIC"
-	jq -r --arg d "$(date +%F)" --arg m "$(date +%Y-%m)" --slurpfile tf "$TRAFFIC" '
+	jq -r --arg d "$(date +%F)" --arg m "$(date +%Y-%m)" --slurpfile tf <(cat "$TRAFFIC" 2>/dev/null) '
 		($tf[0] // {}) as $t
 		| .inbounds[0].settings.clients[].email as $u
 		| [ $u,
@@ -756,6 +853,7 @@ probe_url() {
 }
 
 # 起一个临时客户端，真走一遍梯子
+# （settings 直接平铺：老的 vnext 写法 Xray 26.12.22 起删掉了，平铺的 25.10 起就认）
 selftest() {
 	local sp tmp id pid code url i
 	id=$(jq -r '.inbounds[0].settings.clients[0].id' "$CONF")
@@ -765,8 +863,7 @@ selftest() {
 		log: { loglevel: "none" },
 		inbounds: [{ listen: "127.0.0.1", port: $sp, protocol: "socks", settings: { udp: false } }],
 		outbounds: [{ protocol: "vless",
-			settings: { vnext: [{ address: "127.0.0.1", port: $port,
-				users: [{ id: $id, flow: "xtls-rprx-vision", encryption: "none" }] }] },
+			settings: { address: "127.0.0.1", port: $port, id: $id, flow: "xtls-rprx-vision", encryption: "none" },
 			streamSettings: { network: "raw", security: "reality",
 				realitySettings: { serverName: $sni, fingerprint: "chrome", publicKey: $pbk, shortId: $sid } } }]
 	}' >"$tmp/c.json"
@@ -956,7 +1053,8 @@ del_user() {
 	new=$(mktemp --suffix=.json)
 	jq --arg n "$n" '.inbounds[0].settings.clients |= map(select(.email != $n))' "$CONF" >"$new"
 	apply_conf "$new" || return 0
-	[[ -s $TRAFFIC ]] && jq --arg n "$n" 'map_values(del(.[$n]))' "$TRAFFIC" >"$TRAFFIC.tmp" && mv -f "$TRAFFIC.tmp" "$TRAFFIC"
+	# shellcheck disable=SC2016
+	traffic_lock traffic_write --arg n "$n" 'with_entries(if .key == "_seen" then del(.value.users[$n]) else del(.value[$n]) end)'
 	good "已删掉「$n」，其他人不受影响"
 }
 
@@ -991,7 +1089,7 @@ users_menu() {
 # ───────────────────────────── 菜单：端口 / 伪装 ─────────────────────────────
 
 change_port() {
-	local p old=$PORT new
+	local p old=$PORT new now
 	echo
 	ask "  新端口（直接回车＝自动挑，优先 443）: " ''
 	p=$REPLY
@@ -1012,17 +1110,39 @@ change_port() {
 		bad "端口 $p 已经被别的程序占了"
 		return 0
 	}
+	# 先放行再换：没放行就换，本机自检照样通，外面的人却全断了
+	now=$(fw_detect)
+	if [[ $now != none ]]; then
+		FW=$now # 装完以后才开、换过防火墙的，按现在的来
+		st_set fw "$FW"
+	elif [[ $FW != ufw && $FW != iptables ]]; then
+		FW=none # 现在关着，不用放行（ufw 关着也能先加好）
+	fi
+	case $FW in
+	1panel) confirm "这台的防火墙归 1Panel 管，脚本加不了。TCP $p 已经在面板「主机 → 防火墙」放行了？" || {
+		info "没换。先去面板放行 TCP $p，再回来换"
+		return 0
+	} ;;
+	nft) confirm "这台开着 nftables 防火墙，脚本加不了。TCP $p 已经自己放行了？" || {
+		info "没换。先放行 TCP $p，再回来换"
+		return 0
+	} ;;
+	esac
+	fw_open_port "$p" || {
+		bad "防火墙（$(fw_label "$FW")）没能放行 TCP $p，端口没换，还是 $old"
+		return 0
+	}
 	new=$(mktemp --suffix=.json)
 	jq --argjson p "$p" '.inbounds[0].port = $p' "$CONF" >"$new"
-	fw_open_port "$p"
 	if apply_conf "$new"; then
-		fw_close_port "$old"
+		fw_close_port "$old" || note "防火墙里旧端口 $old 的放行没删掉，先记着，卸载时会再删"
 		good "端口换成 $p 了"
 		[[ $p != 443 ]] && note "Xray 官方建议用 443，别的端口更容易被盯上"
 		fw_hints
 		links_changed_note
 	else
-		fw_close_port "$p"
+		fw_close_port "$p" || note "防火墙里 TCP $p 的放行没删掉，先记着，卸载时会再删"
+		fw_hook up # iptables：清掉刚才加的，只留现在这个端口的
 	fi
 }
 
@@ -1138,17 +1258,22 @@ switch_core() {
 		return 0
 	}
 	collect_traffic
-	cp -p "$BIN" "$BIN.prev"
-	install -m 755 "$tmp/xray" "$BIN"
+	replace_file "$tmp/xray" "$BIN" "$BIN.prev" -m 755 || {
+		bad "$BASE 写不进去（磁盘满了？），没换，还是 $cur"
+		rm -rf "$tmp"
+		return 0
+	}
 	rm -rf "$tmp"
 	if svc_restart && selftest; then
 		good "已换成 Xray ${tag#v}，自检通过（旧版 $cur 留着，可以一键回退）"
 	else
-		bad "换完自检没通过，已自动换回 $cur"
-		install -m 755 "$BIN.prev" "$BIN"
-		svc_restart
+		bad "换完自检没通过，正在换回 $cur……"
+		restored "Xray $cur" mv -f "$BIN.prev" "$BIN"
 	fi
 }
+
+# 现用的和上一版对调。先给现用的多挂一个名字，中途断了 $BIN 也一直在
+flip_core() { ln -f "$BIN" "$BIN.swap" && mv -f "$BIN.prev" "$BIN" && mv -f "$BIN.swap" "$BIN.prev"; }
 
 rollback_core() {
 	local cur prev
@@ -1159,13 +1284,15 @@ rollback_core() {
 	cur=$(xver) prev=$(xver "$BIN.prev")
 	confirm "把 Xray 从 $cur 换回 $prev？" || return 0
 	collect_traffic
-	mv -f "$BIN" "$BIN.swap" && mv -f "$BIN.prev" "$BIN" && mv -f "$BIN.swap" "$BIN.prev"
+	flip_core 2>>"$LOG" || {
+		bad "$BASE 写不进去，没换成"
+		return 0
+	}
 	if svc_restart && selftest; then
 		good "已回退到 $prev（$cur 留着，可以再换回去）"
 	else
-		bad "回退后自检没通过，已换回 $cur"
-		mv -f "$BIN" "$BIN.swap" && mv -f "$BIN.prev" "$BIN" && mv -f "$BIN.swap" "$BIN.prev"
-		svc_restart
+		bad "回退后自检没通过，正在换回 $cur……"
+		restored "Xray $cur" flip_core
 	fi
 }
 
@@ -1271,33 +1398,56 @@ self_update() {
 		good "已经是最新（v$v）"
 		return 0
 	fi
-	install -m 755 "$tmp" "$CMD.new" && mv -f "$CMD.new" "$CMD"
+	put_file "$tmp" "$CMD" -m 755 || {
+		rm -f "$tmp"
+		bad "新脚本写不进 $CMD（磁盘满了？），没换，还是 v$SCRIPT_VERSION"
+		return 0
+	}
 	rm -f "$tmp"
 	good "脚本已更新：v$SCRIPT_VERSION → v$v"
 	pause
 	exec "$CMD" _post_update
 }
 
+# 换完脚本以后，把服务文件也换成新的。停着的服务不拉起来；梯子自己的服务文件没变就不重启，不断线
 post_update() {
 	[[ -f $CONF ]] || return 0
-	if write_units; then
-		systemctl restart "$SVC" >/dev/null 2>&1
+	local running=false
+	systemctl is-active --quiet "$SVC" && running=true
+	{ cp -p "$UNIT" "$BASE/unit.prev" 2>>"$LOG" && write_units; } || {
+		bad "服务文件没写进去（磁盘满了？），服务还按原来的跑，腾出地方再更新一次"
+		return 1
+	}
+	if [[ $UNITS_CHANGED == *"$TUNIT_TIMER"* ]] && systemctl is-active --quiet "$TIMER"; then
+		systemctl restart "$TIMER" >>"$LOG" 2>&1
 	fi
-	return 0
+	[[ $running == true && $UNITS_CHANGED == *"$UNIT"* ]] || {
+		rm -f "$BASE/unit.prev"
+		return 0
+	}
+	load
+	if svc_restart && selftest; then
+		rm -f "$BASE/unit.prev"
+		return 0
+	fi
+	bad "换上新的服务文件以后自检没通过，正在换回原来的……"
+	restored "原来的服务文件" unit_back
+	return 1
 }
+unit_back() { mv -f "$BASE/unit.prev" "$UNIT" && systemctl daemon-reload; }
 
 uninstall() {
-	local p ports uadd bbr pkgs
+	local p ports uadd bbr pkgs left=''
 	echo
 	note "卸载会删掉 REALITY 服务、所有账号和配置，所有人的链接立刻失效。"
 	confirm "确定卸载？" || return 0
 	ports=$(jq -r '(.fw_ours // [])[]' "$STATE" 2>/dev/null)
 	uadd=$(st_get user_added) bbr=$(st_get bbr_added) pkgs=$(st_get pkgs)
 	FW=$(st_get fw)
-	systemctl disable --now reality-traffic.timer >/dev/null 2>&1
+	systemctl disable --now "$TIMER" >/dev/null 2>&1
 	systemctl disable --now "$SVC" >/dev/null 2>&1 # 停服务时会顺手删 iptables 放行
 	fw_hook down
-	for p in $ports; do fw_close_port "$p"; done
+	for p in $ports; do fw_close_port "$p" || left+=" $p"; done
 	rm -f "$UNIT" "$TUNIT_SVC" "$TUNIT_TIMER"
 	systemctl daemon-reload
 	systemctl reset-failed "$SVC" reality-traffic.service >/dev/null 2>&1
@@ -1311,6 +1461,7 @@ uninstall() {
 	info "  · $BASE（程序、配置、账号、流量记录）"
 	info "  · 命令 $CMD"
 	[[ -n $ports || $FW == iptables ]] && info "  · 防火墙里本脚本加的放行规则"
+	[[ -n $left ]] && note "防火墙里这几个端口的放行没删掉（防火墙没在跑？），要自己删一下：TCP$left"
 	[[ $uadd == true ]] && info "  · 系统用户 $RUN_USER"
 	[[ $bbr == true ]] && info "  · BBR 设置文件（下次重启后恢复系统默认）"
 	[[ -n $pkgs ]] && info "  留着没动：安装时补装的小工具（$pkgs），别的程序可能也在用"
@@ -1333,10 +1484,13 @@ update_from_file() {
 	note "这台已经装过（v${v:-?}），手上这个文件是 v$SCRIPT_VERSION"
 	confirm_yes "更新到 v$SCRIPT_VERSION？" || return 0
 	bash -n "$src" 2>/dev/null || die "这个文件不完整，没更新"
-	install -m 755 "$src" "$CMD"
-	post_update
-	good "已更新到 v$SCRIPT_VERSION（账号、配置都没动）"
-	sleep 1
+	put_file "$src" "$CMD" -m 755 || die "写不进 $CMD（磁盘满了？），没更新，还是 v${v:-?}"
+	if post_update; then
+		good "已更新到 v$SCRIPT_VERSION（账号、配置都没动）"
+		sleep 1
+	else
+		pause
+	fi
 }
 
 # ───────────────────────────── 主菜单 ─────────────────────────────
@@ -1403,16 +1557,30 @@ install_abort() {
 	trap - INT TERM
 	echo
 	note "安装没完成，正在把装了一半的东西清掉……"
-	systemctl disable --now reality-traffic.timer "$SVC" >/dev/null 2>&1
-	rm -f "$UNIT" "$TUNIT_SVC" "$TUNIT_TIMER"
-	systemctl daemon-reload >/dev/null 2>&1
-	if [[ -n ${FW_OPENED:-} && -f $STATE ]]; then fw_close_port "$FW_OPENED"; fi
+	# 只清这一次自己建的（MADE 里记着），机器上原来就有的一样不碰
+	if [[ ${MADE:-} == *units* ]]; then
+		systemctl disable --now "$TIMER" "$SVC" >/dev/null 2>&1
+		rm -f "$UNIT" "$TUNIT_SVC" "$TUNIT_TIMER"
+		systemctl daemon-reload >/dev/null 2>&1
+	fi
+	fw_hook down
+	if [[ -n ${FW_OPENED:-} && -f $STATE ]]; then
+		fw_close_port "$FW_OPENED" || note "防火墙里 TCP $FW_OPENED 的放行没删掉，要自己删一下"
+	fi
 	[[ ${BBR_ADDED:-} == true ]] && rm -f "$SYSCTL_FILE"
-	rm -rf "$BASE"
-	rm -f "$CMD"
+	[[ ${MADE:-} == *base* ]] && rm -rf "$BASE"
+	[[ ${MADE:-} == *cmd* ]] && rm -f "$CMD"
 	[[ ${USER_ADDED:-} == true ]] && userdel "$RUN_USER" >/dev/null 2>&1
 	info "已清干净。安装过程记录在 $LOG"
 	exit 1
+}
+
+# 机器上已经有的同名服务（别的程序装的，不管在哪个目录、开没开着）→ 打印名字
+same_name_units() {
+	local u
+	for u in "$UNIT" "$TUNIT_SVC" "$TUNIT_TIMER"; do
+		if [[ -e $u || -L $u ]] || systemctl cat "${u##*/}" >/dev/null 2>&1; then printf '%s ' "${u##*/}"; fi
+	done
 }
 
 install_self() {
@@ -1478,6 +1646,8 @@ install_flow() {
 	# 不覆盖不是自己的东西
 	[[ -e $BASE ]] && die "$BASE 已经存在但不是装好的状态（可能是上次没装完，或别的程序在用），先看一眼再处理"
 	[[ -e $CMD ]] && die "$CMD 已经存在（别的程序？），先看一眼再处理"
+	other=$(same_name_units)
+	[[ -z $other ]] || die "这台已经有同名的服务：$other—— 不是这个脚本装的，没敢动，也没往下装。先看一眼再处理"
 	valid_name "$opt_name" || die "--name 只能用中英文、数字和 _ . -，最多 20 个字"
 	[[ -z $opt_label || $opt_label =~ ^[[:alnum:]_.-]{1,12}$ ]] || die "--label 只能用中英文、数字和 _ . -，最多 12 个字"
 	if [[ -n $opt_port ]]; then
@@ -1494,7 +1664,7 @@ install_flow() {
 
 	LOG=$(mktemp /tmp/reality-install.XXXXXX)
 	chmod 600 "$LOG"
-	USER_ADDED=false BBR_ADDED=false FW_OPENED=''
+	USER_ADDED=false BBR_ADDED=false FW_OPENED='' MADE=''
 	trap 'echo; install_abort' INT TERM
 	echo
 
@@ -1514,17 +1684,18 @@ install_flow() {
 	else
 		tag=$(xray_latest 15) || {
 			step "下载 Xray"
-			step_fail "连不上 GitHub（国内机器常见）。可以用 --offline 离线包装"
+			step_fail "连不上 GitHub（国内机器常见）。在自己电脑上用 deploy.sh 推过来，或用 --offline 离线包装"
 		}
 	fi
 	step "下载 Xray ${tag#v}"
-	mkdir -p "$BASE"
+	{ mkdir -p "${BASE%/*}" && mkdir "$BASE"; } 2>>"$LOG" || step_fail "建不了 $BASE"
+	MADE+=' base'
 	tmpd=$(mktemp -d)
 	fetch_xray "$tag" "$tmpd" || {
 		rm -rf "$tmpd"
 		step_fail "$FETCH_ERR"
 	}
-	install -m 755 "$tmpd/xray" "$BIN"
+	install -m 755 "$tmpd/xray" "$BIN" 2>>"$LOG" || step_fail "写不进 $BASE（磁盘满了？）"
 	rm -rf "$tmpd"
 	if [[ $tag == offline ]]; then step_ok "Xray $(xver)，官方校验码对上"; else step_ok "官方校验码对上"; fi
 
@@ -1561,17 +1732,18 @@ install_flow() {
 	"$BIN" run -test -config "$BASE/config.new.json" >>"$LOG" 2>&1 || step_fail "生成的配置没通过 Xray 检查"
 	chown root:"$RUN_USER" "$BASE"
 	chmod 750 "$BASE"
-	install -m 640 -o root -g "$RUN_USER" "$BASE/config.new.json" "$CONF"
+	install -m 640 -o root -g "$RUN_USER" "$BASE/config.new.json" "$CONF" 2>>"$LOG" || step_fail "写不进 $BASE（磁盘满了？）"
 	rm -f "$BASE/config.new.json"
 	LABEL=${opt_label:-$LOC}
 	[[ $LABEL == XX ]] && LABEL=VPS
 	FW=$(fw_detect)
-	jq -n --arg v "$SCRIPT_VERSION" --arg pbk "$PBK" --arg addr "$ADDR" --arg loc "$LOC" --arg label "$LABEL" \
+	# 变量别叫 $label：jq 1.6（Debian 12 / Ubuntu 22.04 自带的）当关键字，整段报错
+	jq -n --arg v "$SCRIPT_VERSION" --arg pbk "$PBK" --arg addr "$ADDR" --arg loc "$LOC" --arg lb "$LABEL" \
 		--argjson api "$api" --arg fw "$FW" --arg vendor "$VENDOR" --arg pkgs "$PKGS_ADDED" \
 		--argjson ua "$USER_ADDED" --arg created "$(date +%F)" '{
-		script: $v, pbk: $pbk, addr: $addr, loc: $loc, label: $label, api_port: $api,
+		script: $v, pbk: $pbk, addr: $addr, loc: $loc, label: $lb, api_port: $api,
 		fw: $fw, fw_ours: [], vendor: $vendor, pkgs: $pkgs, user_added: $ua, bbr_added: false, created: $created
-	}' >"$STATE"
+	}' >"$STATE" || step_fail "写不进 $BASE（磁盘满了？）"
 	chmod 600 "$STATE"
 	step_ok "端口 $PORT"
 
@@ -1591,10 +1763,12 @@ install_flow() {
 
 	# 6 启动 + 自检
 	step "启动并自检"
+	MADE+=' cmd'
 	install_self || step_fail "装管理命令 $CMD 失败（连不上 GitHub？可以把 install.sh 传到服务器上再运行）"
-	write_units
+	MADE+=' units'
+	write_units || step_fail "服务文件写不进去"
 	systemctl enable --now "$SVC" >>"$LOG" 2>&1 || step_fail "服务起不来"
-	systemctl enable --now reality-traffic.timer >>"$LOG" 2>&1
+	systemctl enable --now "$TIMER" >>"$LOG" 2>&1
 	svc_wait || step_fail "服务起来了但没在端口 $PORT 上监听"
 	selftest || step_fail "自检没通过：本机当客户端连不上自己"
 	step_ok "本机当客户端连自己，成功"
@@ -1606,7 +1780,7 @@ install_flow() {
 	echo
 	line 46
 	good "${BLD}装好了！${RST}以后随时输入 ${CYN}reality${RST} 打开管理界面"
-	[[ $PORT != 443 ]] && note "443 被占了，用的是 $PORT（Xray 官方建议 443，别的端口更容易被盯上）"
+	[[ $PORT != 443 && -z $opt_port ]] && note "443 被占了，用的是 $PORT（Xray 官方建议 443，别的端口更容易被盯上）"
 	fw_hints
 	show_node "$opt_name"
 	echo
@@ -1643,7 +1817,7 @@ main() {
 	local a
 	for a in "$@"; do [[ $a == -y || $a == --yes ]] && ASSUME_YES=1; done
 	if [[ ${1:-} == _post_update ]]; then
-		post_update
+		post_update || pause
 		shift
 	fi
 	if [[ -f $CONF && -x $BIN && -f $STATE ]]; then
